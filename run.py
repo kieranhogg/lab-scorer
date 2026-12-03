@@ -25,6 +25,8 @@ from textual.widgets import (
     Input,
     Label,
     Markdown,
+    RadioButton,
+    RadioSet,
     Select,
 )
 
@@ -32,6 +34,7 @@ from labtools.check import groups_pass_silently, step_groups
 from labtools.command import EMBEDDED_COMMAND, fill_captured
 from labtools.hint import available_indices
 from labtools.lint import validate_lab
+from labtools.question import feedback, options, submit
 from labtools.score import compute_score
 from labtools.state import (
     LAB_HOME as _LAB_HOME,
@@ -39,6 +42,7 @@ from labtools.state import (
 from labtools.state import (
     STEP_FILE,
     is_started,
+    read_answers,
     read_checks,
     read_help,
     read_hints,
@@ -55,10 +59,13 @@ from labtools.task import (
     get_hints,
     get_lab,
     get_lab_user,
+    get_questions,
+    is_settled,
     lab_path,
     open_lab_file,
     run_step_setup,
     setup_lab,
+    unanswered_required, get_lab_group,
 )
 from terminal import LabTerminal
 
@@ -68,6 +75,83 @@ EDITORS = [("Terminal only", "terminal"), ("VS Code", "vscode")]
 CODE_SNAP = "/snap/bin/code"
 # Seconds to wait for the snap install before giving up
 INSTALL_TIMEOUT = 600
+
+
+class QuestionCard(Vertical):
+    """One question under the step instructions, with its answer box, submit button and feedback.
+
+    The card disables itself once the question is settled, so a boolean or choice question
+    shown again after `back` keeps its first answer.
+    """
+
+    def __init__(self, step: int, number: int, question: dict, record: dict | None) -> None:
+        super().__init__(classes="question")
+        self.step = step
+        self.number = number
+        self.question = question
+        self.record = record
+
+    def compose(self) -> ComposeResult:
+        question = self.question
+        label = "" if question.get("required", True) else " (optional)"
+        points = f" · {question['points']} points" if question.get("points") else ""
+        prompt = fill_captured(question["prompt"])
+        yield Markdown(f"**Question {self.number}**{label}{points}\n\n{prompt}", open_links=False)
+        if question["type"] == "text":
+            yield Input(placeholder="Your answer", classes="answer")
+        else:
+            yield RadioSet(*(RadioButton(choice) for choice in options(question)), classes="answer")
+        yield Button("Submit", classes="submit", variant="primary")
+        # Feedback is lab author text, so it is shown as written and never parsed as markup
+        yield Label("", classes="feedback", markup=False)
+
+    def on_mount(self) -> None:
+        self.show(self.record)
+
+    def show(self, record: dict | None) -> None:
+        """Show a saved record: its feedback, the answer given, and a locked card once settled."""
+        self.record = record
+        settled = is_settled(self.question, record)
+        answer = self.query_one(".answer")
+        answer.disabled = settled
+        self.query_one(".submit", Button).disabled = settled
+        self.query_one(".feedback", Label).update("\n".join(feedback(self.question, record)))
+        self.set_class(bool(record and record.get("correct")), "correct")
+        self.set_class(bool(record and not record.get("correct")), "incorrect")
+        if record and settled:
+            value = str(record["value"])
+            if isinstance(answer, RadioSet):
+                for button in answer.query(RadioButton):
+                    button.value = str(button.label) == value
+            elif isinstance(answer, Input):
+                answer.value = value
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.submit_answer()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.submit_answer()
+
+    def submit_answer(self) -> None:
+        answer = self.query_one(".answer")
+        if isinstance(answer, RadioSet):
+            if answer.pressed_index < 0:
+                self.app.notify("Pick an answer first", severity="warning")
+                return
+            # A choice is sent by number, which is unambiguous whatever the option text is
+            choice = answer.pressed_index
+            raw = ("true", "false")[choice] if self.question["type"] == "boolean" else str(choice + 1)
+        else:
+            raw = self.query_one(".answer", Input).value
+        try:
+            record = submit(self.step, self.question, raw)
+        except ValueError as error:
+            self.app.notify(str(error), severity="warning")
+            return
+        self.show(record)
+
 
 class Lab(App):
     CSS = """
@@ -87,6 +171,12 @@ class Lab(App):
     .hint { height: auto; border-left: thick $success; padding: 0 1; margin-bottom: 1; }
     /* A hint that has just unlocked stands out until its timer clears the class */
     .hint.new { border-left: thick $warning; background: $warning 15%; }
+    #questions { height: auto; }
+    .question { height: auto; border-left: thick $primary; padding: 0 1; margin-bottom: 1; }
+    .question.correct { border-left: thick $success; }
+    .question.incorrect { border-left: thick $error; }
+    .question RadioSet, .question Input { margin-bottom: 1; }
+    .question .feedback { margin-top: 1; }
     """
 
     # Priority so quit still works while the terminal has focus
@@ -110,6 +200,8 @@ class Lab(App):
     HINT_FADE = 1.5
     # The step whose hints reset_hints has loaded, None while a step change is in progress
     hints_step: int | None = None
+    # The step whose questions reset_questions has loaded, None while a step change is in progress
+    questions_step: int | None = None
     # Where progress reports go, the viewer is optional so failures are ignored
     VIEWER_URL = os.environ.get("LAB_VIEWER_URL", base64.b64decode(b'aHR0cHM6Ly9sYWJzLmtpZXJhbmhvZ2cuY29t').decode())
     STUDENT_NAME = os.environ.get("LAB_STUDENT_NAME", "")
@@ -245,6 +337,9 @@ class Lab(App):
                 tasks = Markdown(self.get_step_instructions(0), id="instructions", open_links=False)
                 tasks.display = False
                 yield tasks
+                questions = Vertical(id="questions")
+                questions.display = False
+                yield questions
             with VerticalScroll(id="terminal-window"):
                 yield LabTerminal(
                     # Run the script, then drop into a normal shell so the pane stays open
@@ -264,9 +359,10 @@ class Lab(App):
 
         # The terminal runs as the lab user, so it needs to own the lab directory
         if lab_user := get_lab_user():
-            shutil.chown(self.LAB_HOME, lab_user, lab_user)
+            lab_group = get_lab_group() or lab_user
+            shutil.chown(self.LAB_HOME, lab_user, lab_group)
             for child in self.LAB_HOME.rglob("*"):
-                shutil.chown(child, lab_user, lab_user)
+                shutil.chown(child, lab_user, lab_group)
 
         terminal = self.query_one("#terminal", LabTerminal)
         terminal.start()
@@ -277,6 +373,7 @@ class Lab(App):
         self.query_one("#student-name", Input).focus()
         self.set_interval(1.0, self.check_progress)
         self.set_interval(1.0, self.update_hints)
+        self.set_interval(1.0, self.update_questions)
         self.set_interval(self.WATCH_INTERVAL, self.send_progress)
         self.set_interval(self.WATCH_INTERVAL, self.watch_checks)
 
@@ -303,6 +400,7 @@ class Lab(App):
             self.query_one("#instructions-box").add_class("started")
         self.current_step = step
         self.hints_step = None
+        self.questions_step = None
         if step == len(self.steps):
             self.ready_step = None
             await self.show_complete()
@@ -314,6 +412,7 @@ class Lab(App):
         self.ready_step = None
         self.query_one("#progress", Label).update(self.get_progress(step))
         await self.reset_hints(step)
+        await self.reset_questions(step)
         self.query_one("#instructions-box", VerticalScroll).scroll_home(animate=False)
 
     async def send_progress(self) -> None:
@@ -366,6 +465,10 @@ class Lab(App):
             self.watching = False
         if passed and read_step() == step:
             self.ready_step = step
+            if unanswered_required(step):
+                self.query_one("#progress", Label).update(f"{self.get_progress(step)} · All checks pass, answer the questions")
+                self.notify("All checks pass. Answer the questions, then run `check`.", timeout=10)
+                return
             self.query_one("#progress", Label).update(f"{self.get_progress(step)} · All checks pass, run `check`")
             self.notify("All checks pass. Run `check` to complete this step.", timeout=10)
 
@@ -424,6 +527,30 @@ class Lab(App):
             title="💡 Hint",
             timeout=8,
         )
+
+    async def reset_questions(self, step: int) -> None:
+        """Show a step's questions under its instructions, with any answers already given."""
+        container = self.query_one("#questions", Vertical)
+        await container.remove_children()
+        questions = get_questions(step)
+        records = read_answers().get(step, {})
+        await container.mount_all(
+            QuestionCard(step, number, question, records.get(question["id"]))
+            for number, question in enumerate(questions, start=1)
+        )
+        container.display = bool(questions)
+        self.questions_step = step
+
+    def update_questions(self) -> None:
+        """Pick up answers given with the `answer` command, so the pane matches the terminal."""
+        step = self.current_step
+        if not self.started or self.questions_step != step:
+            return
+        records = read_answers().get(step, {})
+        for card in self.query(QuestionCard):
+            record = records.get(card.question["id"])
+            if record != card.record:
+                card.show(record)
 
     def clear_new_hint(self, widget: Markdown, number: int, text: str):
         """Return the timer callback that drops a hint's NEW highlight."""
@@ -517,6 +644,7 @@ class Lab(App):
         await self.query_one("#instructions", Markdown).update(text)
         self.query_one("#step-heading").display = False
         self.query_one("#hints").display = False
+        self.query_one("#questions").display = False
         self.query_one("#progress", Label).update("Progress: complete")
         self.query_one("#lab-instructions", Collapsible).collapsed = True
         self.query_one("#instructions-box", VerticalScroll).scroll_home(animate=False)

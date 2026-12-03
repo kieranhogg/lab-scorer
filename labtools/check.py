@@ -35,6 +35,7 @@ from labtools.task import (
     enter_step,
     get_lab,
     open_lab_file,
+    unanswered_required,
     unmet_requirements,
 )
 
@@ -436,7 +437,10 @@ def main() -> None:
     else:
         required_passed = all_passed = True
 
-    if all_passed:
+    # Checks run first so their feedback still shows while questions are outstanding
+    if all_passed and (unanswered := unanswered_required(step)):
+        console.print(f"Answer {', '.join(unanswered)} to finish this step. Run `answer` to see the questions.")
+    elif all_passed:
         record_pass(step)
         if blocked := unmet_requirements(step + 1):
             console.print(f"Step passed, but the next step needs {', '.join(blocked)} first.")

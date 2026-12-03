@@ -4,7 +4,13 @@ from rich.console import Console
 
 from labtools.check import run_groups, step_groups
 from labtools.state import read_step, record_pass, require_started
-from labtools.task import enter_step, get_lab, get_progression, unmet_requirements
+from labtools.task import (
+    enter_step,
+    get_lab,
+    get_progression,
+    unanswered_required,
+    unmet_requirements,
+)
 
 console = Console()
 
@@ -24,6 +30,9 @@ def main() -> None:
         # Dev skips earn no points, so authors can walk a lab without faking a score.
         # A free lab lets students move on without passing, and they earn nothing for the step.
         enter_step(step + 1)
+        return
+    if unanswered := unanswered_required(step):
+        console.print(f"Answer {', '.join(unanswered)} first. Run `answer` to see the questions.")
         return
     if groups is None:
         record_pass(step)

@@ -10,7 +10,13 @@ from pathlib import Path
 import yaml
 
 from labtools.command import extract_values, run_command, shell_refs
-from labtools.state import LAB_HOME, read_passed, save_captured, write_step
+from labtools.state import (
+    LAB_HOME,
+    read_answers,
+    read_passed,
+    save_captured,
+    write_step,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,12 +136,47 @@ def get_lab_user() -> str | None:
     """Return the account the terminal should run as, or None to stay as the current user."""
     return open_lab_file().get("user")
 
+def get_lab_group() -> str | None:
+    """Return the group the lab files should be owned by, if not set, the user is used."""
+    return open_lab_file().get("group")
+
 def get_hints(step: int) -> list[dict]:
     """Return the hints for one step index, or an empty list if it has none."""
     steps = get_lab()
     if not 0 <= step < len(steps):
         return []
     return steps[step].get("hints") or []
+
+def get_questions(step: int) -> list[dict]:
+    """Return the questions for one step index, or an empty list if it has none."""
+    steps = get_lab()
+    if not 0 <= step < len(steps):
+        return []
+    return steps[step].get("questions") or []
+
+
+def is_settled(question: dict, record: dict | None) -> bool:
+    """Return whether a question takes no more answers.
+
+    Boolean and choice questions settle on the first answer, right or wrong.
+    Text questions settle when answered correctly or when the answer has been revealed.
+    """
+    if not record:
+        return False
+    if question.get("type") != "text":
+        return True
+    return bool(record.get("correct") or record.get("revealed"))
+
+
+def unanswered_required(step: int) -> list[str]:
+    """Return the ids of required questions on a step that are not settled yet."""
+    records = read_answers().get(step, {})
+    return [
+        question["id"]
+        for question in get_questions(step)
+        if question.get("required", True) and not is_settled(question, records.get(question["id"]))
+    ]
+
 
 def get_progression() -> str:
     """Return linear (a step unlocks when the one before is passed) or free."""

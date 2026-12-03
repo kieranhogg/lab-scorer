@@ -1,7 +1,7 @@
 """Tracks lab progress in a JSON file shared by the scorer UI and the lab commands.
 
 The file looks like {"started": true, "step": 1, "checks": {"0": 3}, "hints": {"0": 1}, "passed": {"0": true},
-"entered": {"0": 1730000000.0}, "captured": {"orders": 3}}.
+"entered": {"0": 1730000000.0}, "captured": {"orders": 3}, "answers": {"0": {"port": {"value": "80", "correct": true}}}}.
 Counters, pass marks and the time a step was first entered are keyed by the step they happened on.
 Values captured by setup commands live in a second file, because the step file is wiped each time the app starts
 and setup only runs once.
@@ -148,6 +148,25 @@ def record_check() -> int:
 def record_hint() -> int:
     """Count one hint request on the current step and return that step's total."""
     return _bump("hints")
+
+def read_answers() -> dict[int, dict[str, dict]]:
+    """Return the saved answer records, keyed by step and then question id."""
+    return {int(step): records for step, records in read_state().get("answers", {}).items() if isinstance(records, dict)}
+
+
+def record_answer(step: int, question_id: str, update) -> dict:
+    """Replace a question's answer record with update(old record or None) and return the new record.
+
+    The update runs under the lock, so an answer typed in the terminal and one given in the
+    instructions pane at the same moment cannot both count as the first answer.
+    """
+    with _locked():
+        data = read_state()
+        records = data.setdefault("answers", {}).setdefault(str(step), {})
+        records[question_id] = update(records.get(question_id))
+        _save(data)
+        return records[question_id]
+
 
 def read_help() -> bool:
     """Return whether the student has asked for help and nobody has answered yet."""

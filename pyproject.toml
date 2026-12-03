@@ -16,6 +16,7 @@ check = "labtools.check:main"
 next = "labtools.next:main"
 back = "labtools.back:main"
 hint = "labtools.hint:main"
+answer = "labtools.answer:main"
 helpme = "labtools.helpme:main"
 lablint = "labtools.lint:main"
 

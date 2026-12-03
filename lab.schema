@@ -16,6 +16,10 @@
     "module": {"type": "integer"},
     "unit": {"type": "integer"},
     "description": { "$ref": "#/$defs/content" },
+    "lab_instructions": {
+      "description": "Markdown shown above the start button, and in a collapsible panel once the lab starts.",
+      "type": "string"
+    },
     "progression": {
       "description": "linear: a step unlocks when the previous step's required checks pass. free: any order. Per-step 'requires' overrides either.",
       "enum": ["linear", "free"],
@@ -419,6 +423,72 @@
       ]
     },
 
+    "question": {
+      "description": "A question the learner answers with the answer command or in the instructions pane. Boolean and choice questions take one answer, right or wrong. Text questions take any number of tries.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "prompt", "answer"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "enum": ["text", "choice", "boolean"] },
+        "prompt": { "type": "string", "minLength": 1 },
+        "options": {
+          "description": "Choice only. The learner picks one by number or text.",
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": { "type": ["string", "number"] }
+        },
+        "answer": {
+          "description": "true or false for boolean, one of the options for choice. For text, a string matched exactly ignoring case, or text rules such as matches."
+        },
+        "required": {
+          "description": "If true, the step cannot be passed until the question is settled: answered for boolean and choice, answered correctly or revealed for text.",
+          "type": "boolean",
+          "default": true
+        },
+        "points": { "type": "number", "minimum": 0, "default": 0 },
+        "feedback_on_correct": { "type": "string" },
+        "feedback_on_incorrect": { "type": "string" },
+        "reveal_after_attempts": {
+          "description": "Text only. Show the answer and settle the question after this many wrong tries. A revealed question earns no points.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "reveal_answer": {
+          "description": "Text only. Shown when the answer is revealed. Defaults to the answer, and is needed when the answer rules have no equals.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "boolean" } }, "required": ["type"] },
+          "then": {
+            "properties": { "answer": { "type": "boolean" } },
+            "not": { "anyOf": [{ "required": ["options"] }, { "required": ["reveal_after_attempts"] }, { "required": ["reveal_answer"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "choice" } }, "required": ["type"] },
+          "then": {
+            "required": ["options"],
+            "properties": { "answer": { "type": ["string", "number"] } },
+            "not": { "anyOf": [{ "required": ["reveal_after_attempts"] }, { "required": ["reveal_answer"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "text" } }, "required": ["type"] },
+          "then": {
+            "properties": {
+              "answer": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "number" }, { "$ref": "#/$defs/textMatcher" }] }
+            },
+            "not": { "required": ["options"] }
+          }
+        }
+      ]
+    },
+
     "step": {
       "type": "object",
       "additionalProperties": false,
@@ -427,9 +497,25 @@
         "id": { "$ref": "#/$defs/identifier" },
         "title": { "type": "string", "minLength": 1 },
         "instructions": { "$ref": "#/$defs/content" },
+        "points": {
+          "description": "Earned when the step is passed, less the hint penalty.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0
+        },
+        "links": {
+          "description": "Markdown links shown under the instructions.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "hints": {
           "type": "array",
           "items": { "$ref": "#/$defs/hint" }
+        },
+        "questions": {
+          "description": "Shown under the instructions. Required questions must be settled before check or next passes the step.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/question" }
         },
         "checks": {
           "description": "A step with no checks is informational and passes when the learner advances.",

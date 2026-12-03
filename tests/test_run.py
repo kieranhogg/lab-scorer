@@ -321,3 +321,93 @@ def test_expanded_hints_take_only_the_space_they_need(lab_file):
             assert hint.size.height < 15
 
     asyncio.run(scenario())
+
+
+QUESTION_LAB = """
+title: Test lab
+steps:
+  - id: one
+    title: One
+    instructions: first
+    questions:
+      - {id: port, type: choice, prompt: "Which port?", options: ["22", "80"], answer: "80", feedback_on_correct: Spot on}
+      - {id: path, type: text, prompt: "Which path?", answer: /etc/x, reveal_after_attempts: 2}
+  - {id: two, title: Two, instructions: second}
+"""
+
+
+def test_questions_appear_under_the_instructions_and_lock_once_answered(lab_file):
+    from textual.widgets import Input, RadioSet
+
+    from labtools.state import read_answers
+
+    lab_file(QUESTION_LAB)
+    import run
+
+    async def scenario():
+        app = run.Lab()
+        async with app.run_test(size=(160, 60)) as pilot:
+            start()
+            await pilot.pause(1.5)
+            cards = list(app.query(run.QuestionCard))
+            assert [card.question["id"] for card in cards] == ["port", "path"]
+            choice, text = cards
+            choice.query_one(RadioSet).query(run.RadioButton)[1].value = True
+            # The radio set learns which button is pressed from a message, so let it arrive
+            await pilot.pause(0.1)
+            choice.query_one(".submit", Button).press()
+            await pilot.pause(0.2)
+            assert read_answers()[0]["port"] == {"value": "80", "correct": True}
+            assert choice.query_one(RadioSet).disabled
+            assert "Spot on" in str(choice.query_one(".feedback", Label).render())
+
+            text.query_one(Input).value = "wrong"
+            text.query_one(".submit", Button).press()
+            await pilot.pause(0.2)
+            assert not text.query_one(Input).disabled
+            text.query_one(".submit", Button).press()
+            await pilot.pause(0.2)
+            assert text.query_one(Input).disabled
+            assert "The answer is: /etc/x" in str(text.query_one(".feedback", Label).render())
+
+    asyncio.run(scenario())
+
+
+def test_answers_given_in_the_terminal_show_in_the_pane(lab_file):
+    from textual.widgets import RadioSet
+
+    from labtools import question
+    from labtools.task import get_questions
+
+    lab_file(QUESTION_LAB)
+    import run
+
+    async def scenario():
+        app = run.Lab()
+        async with app.run_test(size=(160, 60)) as pilot:
+            start()
+            await pilot.pause(1.5)
+            question.submit(0, get_questions(0)[0], "22")
+            await pilot.pause(1.5)
+            card = app.query(run.QuestionCard).first()
+            assert card.query_one(RadioSet).disabled
+            assert card.query_one(RadioSet).pressed_index == 0
+            assert "Incorrect" in str(card.query_one(".feedback", Label).render())
+
+    asyncio.run(scenario())
+
+
+def test_step_without_questions_hides_the_question_list(lab_file):
+    lab_file(QUESTION_LAB)
+    import run
+
+    async def scenario():
+        app = run.Lab()
+        async with app.run_test() as pilot:
+            start()
+            write_step(1)
+            await pilot.pause(1.5)
+            assert not app.query_one("#questions").display
+            assert not list(app.query(run.QuestionCard))
+
+    asyncio.run(scenario())

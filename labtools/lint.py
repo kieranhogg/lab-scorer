@@ -27,6 +27,11 @@ JSON_TYPES = {"string", "number", "boolean", "array", "object", "null"}
 FILE_KEYS = {"path", "exists", "contains", "not_contains", "matches", "mode", "owner"}
 CAPTURE_SOURCES = {"stdout", "stderr", "exit_code", "file"}
 CAPTURE_TYPES = {"string", "int", "number", "bool"}
+QUESTION_TYPES = {"text", "choice", "boolean"}
+QUESTION_KEYS = {
+    "id", "type", "prompt", "options", "answer", "required", "points",
+    "feedback_on_correct", "feedback_on_incorrect", "reveal_after_attempts", "reveal_answer",
+}
 
 
 def _is_int(value) -> TypeGuard[int]:
@@ -290,6 +295,86 @@ def _hint_problems(where: str, hint: dict, secrets: set[str]) -> list[str]:
     return problems
 
 
+def _points_problems(where: str, points) -> list[str]:
+    if isinstance(points, bool) or not isinstance(points, (int, float)) or points < 0:
+        return [f"{where}: points must be a number of 0 or more"]
+    return []
+
+
+def _answer_problems(where: str, question: dict, known: set[str]) -> list[str]:
+    """Check the answer, options and reveal settings fit the question type."""
+    kind = question.get("type")
+    answer = question.get("answer")
+    problems = []
+    if kind != "choice" and "options" in question:
+        problems.append(f"{where}: options are only allowed on choice questions")
+    if kind != "text":
+        problems += [f"{where}: {key} is only allowed on text questions" for key in ("reveal_after_attempts", "reveal_answer") if key in question]
+    if kind == "boolean" and not isinstance(answer, bool):
+        problems.append(f"{where}: answer must be true or false")
+    elif kind == "choice":
+        choices = question.get("options")
+        if not isinstance(choices, list) or len(choices) < 2 or not all(isinstance(c, (str, int, float)) and not isinstance(c, bool) for c in choices):
+            problems.append(f"{where}: options must list 2 or more strings or numbers")
+        elif len({str(c) for c in choices}) != len(choices):
+            problems.append(f"{where}: options must be unique")
+        elif str(answer) not in {str(c) for c in choices}:
+            problems.append(f"{where}: answer must be one of the options")
+    elif kind == "text":
+        if isinstance(answer, dict):
+            problems += _text_problems(where, "answer", answer, known)
+            if "reveal_after_attempts" in question and "equals" not in answer and not question.get("reveal_answer"):
+                problems.append(f"{where}: reveal_answer is needed when the answer has no equals")
+        elif not (isinstance(answer, (str, int, float)) and not isinstance(answer, bool) and str(answer).strip()):
+            problems.append(f"{where}: answer must be text or text rules such as {{matches: ...}}")
+        limit = question.get("reveal_after_attempts", 1)
+        if not (_is_int(limit) and limit >= 1):
+            problems.append(f"{where}: reveal_after_attempts must be an integer of 1 or more")
+        if "reveal_answer" in question and not (isinstance(question["reveal_answer"], str) and question["reveal_answer"]):
+            problems.append(f"{where}: reveal_answer must be non-empty text")
+    return problems
+
+
+def _question_problems(where: str, question, known: set[str], secrets: set[str]) -> list[str]:
+    if not isinstance(question, dict):
+        return [f"{where}: question must be a mapping"]
+    if unknown := question.keys() - QUESTION_KEYS:
+        return [f"{where}: unknown question keys {sorted(unknown)}"]
+    problems = []
+    if not ID_PATTERN.match(str(question.get("id", ""))):
+        problems.append(f"{where}: question id must be lowercase letters, digits, - and _")
+    if question.get("type") not in QUESTION_TYPES:
+        return [*problems, f"{where}: type must be one of {sorted(QUESTION_TYPES)}"]
+    if not (isinstance(question.get("prompt"), str) and question["prompt"]):
+        problems.append(f"{where}: missing prompt")
+    if "answer" not in question:
+        return [*problems, f"{where}: missing answer"]
+    problems += _answer_problems(where, question, known)
+    if not isinstance(question.get("required", True), bool):
+        problems.append(f"{where}: required must be true or false")
+    problems += _points_problems(where, question.get("points", 0))
+    for key in ("feedback_on_correct", "feedback_on_incorrect"):
+        if key in question and not isinstance(question[key], str):
+            problems.append(f"{where}: {key} must be text")
+    for key in ("prompt", "feedback_on_correct", "feedback_on_incorrect", "reveal_answer"):
+        problems += _secret_problems(f"{where}/{key}", question.get(key), secrets)
+    # The answer is shown to the student once revealed, so it must not name a secret either
+    if "reveal_after_attempts" in question and not question.get("reveal_answer"):
+        problems += _secret_problems(f"{where}/answer", str(question["answer"]), secrets)
+    return problems
+
+
+def _questions_problems(where: str, questions, known: set[str], secrets: set[str]) -> list[str]:
+    if not isinstance(questions, list):
+        return [f"{where}: questions must be a list"]
+    ids = [question.get("id") for question in questions if isinstance(question, dict)]
+    problems = [f"{where}: duplicate question id {duplicate}" for duplicate in sorted({i for i in ids if i and ids.count(i) > 1})]
+    for number, question in enumerate(questions, start=1):
+        label = question.get("id") if isinstance(question, dict) and question.get("id") else f"question {number}"
+        problems += _question_problems(f"{where}/{label}", question, known, secrets)
+    return problems
+
+
 def _content_problems(where: str, value, base_dir: Path | None) -> list[str]:
     """Inline text, or {file: path} relative to the lab file."""
     if isinstance(value, str):
@@ -346,9 +431,7 @@ def validate_lab(lab, base_dir: Path | None = None) -> list[str]:
         if step.get("instructions"):
             problems += _content_problems(f"{where}/instructions", step["instructions"], base_dir)
             problems += _secret_problems(f"{where}/instructions", step["instructions"], secrets)
-        points = step.get("points", 0)
-        if isinstance(points, bool) or not isinstance(points, (int, float)) or points < 0:
-            problems.append(f"{where}: points must be a number of 0 or more")
+        problems += _points_problems(where, step.get("points", 0))
         requires = step.get("requires", [])
         if not isinstance(requires, list) or len(set(map(str, requires))) != len(requires):
             problems.append(f"{where}: requires must be a list of unique step ids")
@@ -358,6 +441,8 @@ def validate_lab(lab, base_dir: Path | None = None) -> list[str]:
         problems += _checks_problems(where, step.get("checks") or [], known, secrets)
         for hint in step.get("hints") or []:
             problems += _hint_problems(f"{where}/{hint.get('id')}", hint, secrets)
+        if "questions" in step:
+            problems += _questions_problems(where, step["questions"], known, secrets)
     problems += _checks_problems("final_checks", lab.get("final_checks") or [], known, secrets)
     problems += _setup_problems("setup", lab.get("setup"), base_dir, look_for_scripts=True)
     return problems
