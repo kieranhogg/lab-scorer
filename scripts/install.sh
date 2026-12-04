@@ -95,7 +95,7 @@ main() {
 JSON
 
     if ! command -v code >/dev/null && command -v snap >/dev/null; then
-        quiet snap install code --classic || echo "VS Code install failed, install it by hand" >&2
+        snap install code --classic >>"$LOG" 2>&1 || echo "VS Code install failed, install it by hand" >&2
     fi
 
     cat > /usr/local/bin/lab <<EOF
