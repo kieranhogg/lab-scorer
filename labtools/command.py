@@ -6,6 +6,7 @@ Wrap it in double quotes like any shell variable, otherwise a value with spaces 
 """
 import json
 import os
+import pwd
 import re
 import subprocess
 from pathlib import Path
@@ -62,7 +63,8 @@ def run_command(entry: dict, command: str, home: Path, default_timeout: float | 
         **{name: fill_captured(value) for name, value in (entry.get("env") or {}).items()},
     }
     argv = ["bash", "-c", command]
-    if entry.get("as_user"):
+    # runuser only works as root. Commands such as check run as the student, who is often the as_user already.
+    if entry.get("as_user") and entry["as_user"] != pwd.getpwuid(os.geteuid()).pw_name:
         argv = [RUNUSER, "-p", "-u", entry["as_user"], "--", *argv]
     return subprocess.run(
         argv,
